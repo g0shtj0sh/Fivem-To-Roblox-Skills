@@ -108,13 +108,62 @@ local function onThumbstick(_, _, obj)
 	return Enum.ContextActionResult.Pass
 end
 
+-- Tactile / joystick dynamique : on lit le déplacement que les contrôles de Roblox calculent déjà.
+-- Depuis 2025, le module de joueur de Roblox vit dans StarterPlayer.PlayerModule et passe par l'Input Action System :
+-- le joystick alimente l'action CharacterContext.MoveAction (Direction2D, X = droite, Y = avant). Les anciennes places
+-- gardent PlayerScripts.PlayerModule et GetControls():GetMoveVector(). On cherche sans jamais attendre : l'ancien
+-- WaitForChild("PlayerModule") sur PlayerScripts attendait à l'infini à chaque image (le module n'y est plus), si bien
+-- que Controls n'était jamais mis à jour sur téléphone et que la voiture n'avançait pas (constaté le 2026-11-28 sur
+-- le profil Galaxy A06 de Studio).
+local moveSource -- fonction qui rend le vecteur de déplacement (Z négatif = avant), ou nil tant que rien n'est trouvé
+local nextLookup = 0
+
+local function findMoveSource()
+	-- pas de table { a, b } avec un a nil : ipairs s'arrêterait au premier trou et ne verrait jamais b
+	local candidates = {}
+	local scripts = Players.LocalPlayer:FindFirstChild("PlayerScripts")
+	local legacy = scripts and scripts:FindFirstChild("PlayerModule")
+	if legacy then
+		table.insert(candidates, legacy)
+	end
+	local current = game:GetService("StarterPlayer"):FindFirstChild("PlayerModule")
+	if current then
+		table.insert(candidates, current)
+	end
+	for _, pm in ipairs(candidates) do
+		local contexts = pm and pm:FindFirstChild("InputContexts")
+		local action = contexts and contexts:FindFirstChild("MoveAction", true)
+		if action and action:IsA("InputAction") then
+			return function()
+				local v = action:GetState()
+				return typeof(v) == "Vector2" and Vector3.new(v.X, 0, -v.Y) or Vector3.zero
+			end
+		end
+		if pm and pm:IsA("ModuleScript") then
+			local ok, module = pcall(require, pm)
+			if ok and type(module) == "table" and type(module.GetControls) == "function" then
+				local controls = module:GetControls()
+				return function()
+					return controls:GetMoveVector()
+				end
+			end
+		end
+	end
+	return nil
+end
+
 local function getMoveVector()
-	-- tactile / joystick dynamique : on réutilise le module de contrôle de Roblox
-	local ok, vec = pcall(function()
-		local pm = require(Players.LocalPlayer:WaitForChild("PlayerScripts"):WaitForChild("PlayerModule"))
-		return pm:GetControls():GetMoveVector()
-	end)
-	return ok and vec or Vector3.zero
+	if not moveSource and os.clock() >= nextLookup then
+		nextLookup = os.clock() + 1 -- au plus une recherche par seconde tant que les contrôles ne sont pas prêts
+		moveSource = findMoveSource()
+	end
+	if moveSource then
+		local ok, vec = pcall(moveSource)
+		if ok and typeof(vec) == "Vector3" then
+			return vec
+		end
+	end
+	return Vector3.zero
 end
 
 local function step(dt)
